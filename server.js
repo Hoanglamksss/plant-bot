@@ -1,4 +1,6 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+import { fileURLToPath } from 'url';
+dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)), override: true });
 import express from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
@@ -32,16 +34,31 @@ async function auth(req, res, next) {
 }
 
 // ---------- Gọi Gemini, lỗi thì thử model dự phòng ----------
-async function generateStream(args) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const RETRYABLE = new Set([429, 500, 503, 504]);
+
+// Thử từng model, mỗi model tối đa 2 lần; lỗi tạm thời thì chờ rồi thử lại
+async function withRetry(fn) {
+  let lastErr;
   for (const model of MODELS) {
-    try {
-      return await ai.models.generateContentStream({ ...args, model });
-    } catch (e) {
-      console.error('LLM lỗi', model, e.status || e.message);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await fn(model);
+      } catch (e) {
+        lastErr = e;
+        console.error('LLM lỗi', model, 'lần', attempt + 1, e.status || e.message);
+        if (!RETRYABLE.has(e.status)) break; // lỗi không tạm thời: sang model khác ngay
+        await sleep(1500 * (attempt + 1));
+      }
     }
   }
-  throw new Error('LLM_UNAVAILABLE');
+  throw lastErr || new Error('LLM_UNAVAILABLE');
 }
+
+const generateStream = (args) =>
+  withRetry((model) => ai.models.generateContentStream({ ...args, model }));
+const generateOnce = (args) =>
+  withRetry((model) => ai.models.generateContent({ ...args, model }));
 
 // ---------- Thời tiết (Open-Meteo, không cần key) ----------
 async function getWeather(lat, lon) {
@@ -73,12 +90,18 @@ async function embed(text) {
 
 async function retrieve(db, question) {
   try {
-    const { data } = await db.rpc('match_chunks', {
+    const { data, error } = await db.rpc('match_chunks', {
       query_embedding: await embed(question),
       match_count: 4,
     });
-    return (data || []).filter((c) => c.similarity > 0.6);
-  } catch {
+    if (error) {
+      console.error('RAG rpc lỗi:', error.message);
+      return [];
+    }
+    console.log('RAG độ giống:', (data || []).map((c) => c.similarity.toFixed(3)));
+    return (data || []).filter((c) => c.similarity > 0.4);
+  } catch (e) {
+    console.error('RAG embed lỗi:', e.message || e);
     return [];
   }
 }
@@ -197,8 +220,8 @@ app.post('/api/schedule', auth, async (req, res) => {
     const weather = lat && lon ? await getWeather(lat, lon) : null;
     const today = new Date().toISOString().slice(0, 10);
 
-    const r = await ai.models.generateContent({
-      model: MODELS[0],
+    const r = await generateOnce({
+  
       contents:
         `Hôm nay là ${today}. Tạo lịch chăm sóc 14 ngày cho cây: ${JSON.stringify(plant)}. ` +
         `Thời tiết: ${weather ?? 'không rõ'}. Chỉ trả JSON dạng ` +
