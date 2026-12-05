@@ -9,7 +9,18 @@ import { createClient } from '@supabase/supabase-js';
 
 const app = express();
 app.set('trust proxy', 1); // cần khi chạy sau proxy của Render
-app.use(cors({ origin: process.env.ALLOWED_ORIGIN || '*' }));
+const allowedOrigins = (process.env.ALLOWED_ORIGIN || '*')
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, '')) // bỏ khoảng trắng và dấu "/" thừa ở cuối
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: allowedOrigins.includes('*')
+      ? '*'
+      : (origin, cb) => cb(null, !origin || allowedOrigins.includes(origin)),
+  })
+);
 app.use(express.json({ limit: '6mb' }));
 app.use('/api/', rateLimit({ windowMs: 60_000, limit: 20 }));
 
