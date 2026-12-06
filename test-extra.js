@@ -88,7 +88,11 @@ if (cmd === 'image') {
     console.error('Lỗi', res.status, j);
     process.exit(1);
   }
-  for (const r of j.reminders) console.log(`${r.due_date}  ${r.task}  ${r.note}`);
+  if (!Array.isArray(j.items)) {
+    console.error('Response thiếu danh sách xem trước:', j);
+    process.exit(1);
+  }
+  for (const item of j.items) console.log(`${item.date}  ${item.title}  ${item.activity}  ${item.note}`);
 } else if (cmd === 'feedback') {
   const rating = Number(b);
   const res = await fetch(`${API}/api/feedback`, {

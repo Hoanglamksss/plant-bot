@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'url';
 dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)), override: true });
 import express from 'express';
@@ -23,6 +24,12 @@ app.use(
 );
 app.use(express.json({ limit: '6mb' }));
 app.use('/api/', rateLimit({ windowMs: 60_000, limit: 20 }));
+app.use((req, _res, next) => {
+  req.requestId = randomUUID();
+  req.requestStartedAt = performance.now();
+  req.timings = {};
+  next();
+});
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const MODELS = [
@@ -32,6 +39,7 @@ const MODELS = [
 
 // ---------- Xác thực: mỗi request dùng JWT của user, RLS tự lọc dữ liệu ----------
 async function auth(req, res, next) {
+  const startedAt = performance.now();
   const token = (req.headers.authorization || '').replace('Bearer ', '');
   if (!token) return res.status(401).json({ error: 'Chưa đăng nhập' });
   const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
@@ -41,7 +49,34 @@ async function auth(req, res, next) {
   if (error || !data.user) return res.status(401).json({ error: 'Phiên đăng nhập hết hạn' });
   req.db = db;
   req.user = data.user;
+  req.timings.auth_ms = Math.round(performance.now() - startedAt);
   next();
+}
+
+async function timed(timings, key, operation) {
+  const startedAt = performance.now();
+  try {
+    return await operation();
+  } finally {
+    timings[key] = (timings[key] || 0) + Math.round(performance.now() - startedAt);
+  }
+}
+
+function logChatTiming(req, firstTokenAt, modelStartedAt, modelEndedAt) {
+  console.info(JSON.stringify({
+    event: 'chat_timing',
+    request_id: req.requestId,
+    auth_ms: req.timings.auth_ms ?? null,
+    plants_db_ms: req.timings.plants_db_ms ?? null,
+    history_db_ms: req.timings.history_db_ms ?? null,
+    conversation_db_ms: req.timings.conversation_db_ms ?? null,
+    weather_ms: req.timings.weather_ms ?? null,
+    embedding_ms: req.timings.embedding_ms ?? null,
+    retrieval_db_ms: req.timings.retrieval_db_ms ?? null,
+    model_first_token_ms: modelStartedAt === null || modelEndedAt === null ? null : Math.round(modelEndedAt - modelStartedAt),
+    first_token_ms: firstTokenAt === null ? null : Math.round(firstTokenAt - req.requestStartedAt),
+    total_ms: Math.round(performance.now() - req.requestStartedAt),
+  }));
 }
 
 // ---------- Gọi Gemini, lỗi thì thử model dự phòng ----------
@@ -72,19 +107,33 @@ const generateOnce = (args) =>
   withRetry((model) => ai.models.generateContent({ ...args, model }));
 
 // ---------- Thời tiết (Open-Meteo, không cần key) ----------
+const weatherCache = new Map();
+const weatherTtlMs = 12 * 60 * 1000;
+const weatherCacheLimit = 256;
+
 async function getWeather(lat, lon) {
+  const key = `${Math.round(lat * 100) / 100},${Math.round(lon * 100) / 100}`;
+  const cached = weatherCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached) weatherCache.delete(key);
   try {
     const url =
-      `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+      `https://api.open-meteo.com/v1/forecast?latitude=${key.split(',')[0]}&longitude=${key.split(',')[1]}` +
       `&current=temperature_2m,relative_humidity_2m,precipitation` +
       `&daily=precipitation_probability_max&forecast_days=3&timezone=auto`;
-    const j = await (await fetch(url, { signal: AbortSignal.timeout(5000) })).json();
-    return (
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error(`weather_http_${response.status}`);
+    const j = await response.json();
+    const value = (
       `Hiện tại ${j.current.temperature_2m}°C, độ ẩm ${j.current.relative_humidity_2m}%, ` +
       `mưa ${j.current.precipitation}mm. Xác suất mưa 3 ngày tới: ` +
       `${j.daily.precipitation_probability_max.join('%, ')}%.`
     );
-  } catch {
+    weatherCache.set(key, { value, expiresAt: Date.now() + weatherTtlMs });
+    if (weatherCache.size > weatherCacheLimit) weatherCache.delete(weatherCache.keys().next().value);
+    return value;
+  } catch (error) {
+    console.warn('[weather] provider_unavailable', error instanceof Error ? error.message : 'unknown_error');
     return null;
   }
 }
@@ -99,12 +148,24 @@ async function embed(text) {
   return r.embeddings[0].values;
 }
 
-async function retrieve(db, question) {
+function shouldRetrieve(question) {
+  const normalized = question.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  if (/^(xin chao|chao|hello|hi|hey|cam on|tam biet)(\b|[!.? ]*$)/.test(normalized)) return false;
+  return normalized.split(/\s+/).filter(Boolean).length >= 4;
+}
+
+async function retrieve(db, question, timings) {
+  if (!shouldRetrieve(question)) {
+    timings.embedding_ms = 0;
+    timings.retrieval_db_ms = 0;
+    return [];
+  }
   try {
-    const { data, error } = await db.rpc('match_chunks', {
-      query_embedding: await embed(question),
+    const embedding = await timed(timings, 'embedding_ms', () => embed(question));
+    const { data, error } = await timed(timings, 'retrieval_db_ms', () => db.rpc('match_chunks', {
+      query_embedding: embedding,
       match_count: 4,
-    });
+    }));
     if (error) {
       console.error('RAG rpc lỗi:', error.message);
       return [];
@@ -126,49 +187,84 @@ app.post('/api/chat', auth, async (req, res) => {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (plantId && (typeof plantId !== 'string' || !UUID_RE.test(plantId)))
     return res.status(400).json({ error: 'plantId không hợp lệ' });
-  if (!message || message.length > 2000)
+  if (typeof message !== 'string' || !message.trim() || message.length > 2000)
     return res.status(400).json({ error: 'Tin nhắn không hợp lệ' });
-  if (image && (!/^image\/(jpeg|png|webp)$/.test(image.mimeType) || image.data.length > 5_000_000))
+  if (image && (!/^image\/(jpeg|png|webp)$/.test(image.mimeType) || typeof image.data !== 'string' || image.data.length > 5_000_000))
     return res.status(400).json({ error: 'Ảnh không hợp lệ hoặc quá lớn' });
 
   let started = false;
+  let firstTokenAt = null;
+  let modelStartedAt = null;
+  let modelEndedAt = null;
   const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
 
   try {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    res.write(': connected\n\n');
+    started = true;
+
+    const hasCoordinates = Number.isFinite(lat) && Number.isFinite(lon)
+      && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
     const [hist, plants, weather, chunks] = await Promise.all([
-      conversationId
+      timed(req.timings, 'history_db_ms', () => conversationId
         ? req.db.from('messages')
             .select('role,content')
             .eq('conversation_id', conversationId)
             .order('created_at', { ascending: false })
-            .limit(10)
-        : { data: [] },
-      req.db.from('plants').select('id,name,species,location,planted_at,notes'),
-      lat && lon ? getWeather(lat, lon) : null,
-      retrieve(req.db, message),
+            .limit(6)
+        : Promise.resolve({ data: [], error: null })),
+      timed(req.timings, 'plants_db_ms', () => req.db.from('plants')
+        .select('id,external_id,name,species,location,planted_at,notes')
+        .eq('user_id', req.user.id)),
+      hasCoordinates
+        ? timed(req.timings, 'weather_ms', () => getWeather(lat, lon))
+        : Promise.resolve(null),
+      retrieve(req.db, message, req.timings),
     ]);
-
-    if (plantId && plants.error) throw plants.error;
+    if (hist.error) throw hist.error;
+    if (plants.error) throw plants.error;
     const allPlants = plants.data || [];
-    const focus = plantId ? allPlants.find((p) => p.id === plantId.toLowerCase()) : null;
-    if (plantId && !focus) return res.status(404).json({ error: 'Không tìm thấy cây đã chọn' });
+    const focus = plantId
+      ? allPlants.find((p) => p.external_id === plantId.toLowerCase() || p.id === plantId.toLowerCase())
+      : null;
+    if (plantId && !focus) {
+      send({ error: 'Không tìm thấy cây đã chọn. Hãy đồng bộ lại hồ sơ cây rồi thử lại.' });
+      return res.end();
+    }
 
     let convId = conversationId;
     if (!convId) {
-      const { data, error } = await req.db
+      const { data, error } = await timed(req.timings, 'conversation_db_ms', () => req.db
         .from('conversations')
-        .insert({ title: message.slice(0, 40), plant_id: plantId || null })
+        .insert({ title: message.slice(0, 40), plant_id: focus?.id || null })
         .select()
-        .single();
+        .single());
       if (error) throw error;
       convId = data.id;
+    } else {
+      const { data, error } = await timed(req.timings, 'conversation_db_ms', () => req.db
+        .from('conversations')
+        .update({ plant_id: focus?.id || null })
+        .eq('id', convId)
+        .select('id')
+        .maybeSingle());
+      if (error) throw error;
+      if (!data) {
+        send({ error: 'Không tìm thấy cuộc trò chuyện này.' });
+        return res.end();
+      }
     }
 
     const system = `Bạn là trợ lý chăm sóc cây trồng. Trả lời bằng tiếng Việt tự nhiên, ngắn gọn, dễ làm theo.
 Quy tắc: chỉ khuyên khi có cơ sở, không chắc thì nói rõ; không đưa liều lượng thuốc bảo vệ thực vật cụ thể;
 bệnh nặng thì khuyên hỏi cán bộ khuyến nông. Nếu dùng tài liệu tham khảo, ghi [số] ngay sau ý đó.
-Cây người dùng đang hỏi (trả lời đúng cho cây này): ${focus ? JSON.stringify(focus) : 'không chọn cây cụ thể'}
-Các cây khác của người dùng: ${JSON.stringify(allPlants.filter((p) => p !== focus))}
+Hồ sơ cây người dùng đang hỏi (chỉ tư vấn theo cây này): ${focus ? JSON.stringify(focus) : 'chưa chọn cây cụ thể'}
 Thời tiết: ${weather ?? 'không có dữ liệu'}
 Tài liệu tham khảo:
 ${chunks.map((c, i) => `[${i + 1}] ${c.content}`).join('\n') || '(không có)'}`;
@@ -186,41 +282,42 @@ ${chunks.map((c, i) => `[${i + 1}] ${c.content}`).join('\n') || '(không có)'}`
 
     const contents = [...history, { role: 'user', parts }];
 
-    const stream = await generateStream({ contents, config: { systemInstruction: system } });
-
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-    });
-    started = true;
     send({
       conversationId: convId,
       sources: chunks.map((c, i) => ({ n: i + 1, title: c.source_title, url: c.source_url })),
     });
+    modelStartedAt = performance.now();
+    const stream = await generateStream({ contents, config: { systemInstruction: system } });
 
     let full = '';
     for await (const chunk of stream) {
       if (chunk.text) {
+        firstTokenAt ??= performance.now();
+        modelEndedAt ??= firstTokenAt;
         full += chunk.text;
         send({ t: chunk.text });
       }
     }
+    modelEndedAt ??= performance.now();
 
     // Lưu 2 lần riêng để created_at khác nhau, giữ đúng thứ tự khi đọc lại
-    await req.db
-      .from('messages')
-      .insert({ conversation_id: convId, role: 'user', content: message, has_image: !!image });
-    const { data: saved } = await req.db
-      .from('messages')
-      .insert({ conversation_id: convId, role: 'assistant', content: full })
-      .select()
-      .single();
+    await timed(req.timings, 'conversation_db_ms', async () => {
+      await req.db
+        .from('messages')
+        .insert({ conversation_id: convId, role: 'user', content: message, has_image: !!image });
+      const { data: saved } = await req.db
+        .from('messages')
+        .insert({ conversation_id: convId, role: 'assistant', content: full })
+        .select()
+        .single();
 
-    send({ done: true, messageId: saved?.id });
+      send({ done: true, messageId: saved?.id });
+    });
+    logChatTiming(req, firstTokenAt, modelStartedAt, modelEndedAt);
     res.end();
   } catch (e) {
-    console.error(e);
+    console.error('[chat] request_failed', req.requestId, e instanceof Error ? e.message : 'unknown_error');
+    logChatTiming(req, firstTokenAt, modelStartedAt, modelEndedAt);
     const msg = 'Xin lỗi, hệ thống đang bận. Bạn thử lại sau ít phút nhé.';
     if (started) {
       send({ error: msg });
@@ -231,42 +328,169 @@ ${chunks.map((c, i) => `[${i + 1}] ${c.content}`).join('\n') || '(không có)'}`
   }
 });
 
+app.post('/api/scan', auth, async (req, res) => {
+  const { image, plantId, speciesCode } = req.body;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const supportedSpecies = new Set(['tomato', 'cucumber', 'chili', 'basil', 'mint']);
+  if (!supportedSpecies.has(speciesCode)) {
+    return res.status(400).json({ error: 'Loại cây chưa được hỗ trợ để phân tích ảnh.' });
+  }
+  if (plantId && (typeof plantId !== 'string' || !UUID_RE.test(plantId))) {
+    return res.status(400).json({ error: 'plantId không hợp lệ' });
+  }
+  if (!image || image.mimeType !== 'image/jpeg' || typeof image.data !== 'string'
+    || image.data.length > 5_000_000 || image.data.length % 4 !== 0
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) {
+    return res.status(400).json({ error: 'Ảnh JPEG không hợp lệ hoặc quá lớn.' });
+  }
+
+  try {
+    let plant = null;
+    if (plantId) {
+      const { data, error } = await req.db.from('plants')
+        .select('id,external_id,name,species,location,planted_at,notes')
+        .eq('user_id', req.user.id)
+        .or(`external_id.eq.${plantId.toLowerCase()},id.eq.${plantId.toLowerCase()}`)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ error: 'Không tìm thấy cây đã chọn.' });
+      plant = data;
+    }
+
+    const speciesLabels = {
+      tomato: 'cà chua',
+      cucumber: 'dưa leo',
+      chili: 'ớt',
+      basil: 'húng quế',
+      mint: 'bạc hà',
+    };
+    const prompt = `Phân tích ảnh cây ${speciesLabels[speciesCode]} theo triệu chứng nhìn thấy. ` +
+      `Không khẳng định bệnh nếu ảnh không đủ cơ sở; mức chắc chắn phải là một trong: cao, trung bình, thấp. ` +
+      `Chỉ gợi ý bước xử lý an toàn, không kê liều thuốc bảo vệ thực vật. ` +
+      `Trả duy nhất JSON theo cấu trúc: ` +
+      `{"suspectedDisease":"...","confidence":"cao|trung bình|thấp",` +
+      `"symptomsObserved":["..."],"treatmentSteps":["..."],` +
+      `"consultAgronomistWhen":"..."}.` +
+      `Nêu rõ khi nào cần hỏi cán bộ khuyến nông. ` +
+      (plant ? `Hồ sơ cây đã chọn: ${JSON.stringify(plant)}.` : 'Người dùng chưa chọn hồ sơ cây.');
+    const result = await generateOnce({
+      contents: [{
+        role: 'user',
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: 'image/jpeg', data: image.data } },
+        ],
+      }],
+      config: {
+        responseMimeType: 'application/json',
+        maxOutputTokens: 1024,
+        systemInstruction: 'Bạn là chuyên gia chăm sóc cây trồng. Không suy diễn dấu hiệu không nhìn thấy; nếu chưa đủ bằng chứng, nói chưa thể xác định.',
+      },
+    });
+
+    let parsed;
+    try {
+      parsed = JSON.parse(result.text);
+    } catch {
+      throw new Error('AI_SCAN_INVALID_JSON');
+    }
+    const isText = (value, maxLength) => typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
+    const isTextList = (value) => Array.isArray(value) && value.length <= 8
+      && value.every((item) => isText(item, 500));
+    if (!parsed || typeof parsed !== 'object'
+      || !isText(parsed.suspectedDisease, 200)
+      || !['cao', 'trung bình', 'thấp'].includes(parsed.confidence)
+      || !isTextList(parsed.symptomsObserved)
+      || !isTextList(parsed.treatmentSteps)
+      || !isText(parsed.consultAgronomistWhen, 800)) {
+      throw new Error('AI_SCAN_INVALID_SHAPE');
+    }
+
+    res.json({
+      suspectedDisease: parsed.suspectedDisease.trim(),
+      confidence: parsed.confidence,
+      symptomsObserved: parsed.symptomsObserved.map((item) => item.trim()),
+      treatmentSteps: parsed.treatmentSteps.map((item) => item.trim()),
+      consultAgronomistWhen: parsed.consultAgronomistWhen.trim(),
+    });
+  } catch (error) {
+    console.error('[scan] analysis_failed', req.requestId, error instanceof Error ? error.message : 'unknown_error');
+    res.status(503).json({ error: 'AI chưa thể phân tích ảnh lúc này. Hãy thử lại; kết quả không được thay bằng lời khuyên mẫu.' });
+  }
+});
+
 // ---------- Tạo lịch chăm sóc ----------
 app.post('/api/schedule', auth, async (req, res) => {
   try {
     const { plantId, lat, lon } = req.body;
-    const { data: plant } = await req.db.from('plants').select('*').eq('id', plantId).single();
+    if (typeof plantId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(plantId)) {
+      return res.status(400).json({ error: 'plantId không hợp lệ' });
+    }
+    const { data: plant, error: plantError } = await req.db.from('plants')
+      .select('*')
+      .eq('user_id', req.user.id)
+      .or(`external_id.eq.${plantId.toLowerCase()},id.eq.${plantId.toLowerCase()}`)
+      .maybeSingle();
+    if (plantError) throw plantError;
     if (!plant) return res.status(404).json({ error: 'Không tìm thấy cây' });
 
-    const weather = lat && lon ? await getWeather(lat, lon) : null;
-    const today = new Date().toISOString().slice(0, 10);
+    const hasPosition = Number.isFinite(lat) && Number.isFinite(lon);
+    const weather = hasPosition ? await getWeather(lat, lon) : null;
+    const dateParts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const today = `${dateParts.find((part) => part.type === 'year')?.value}-${dateParts.find((part) => part.type === 'month')?.value}-${dateParts.find((part) => part.type === 'day')?.value}`;
+    const profile = {
+      name: plant.name,
+      species: plant.species,
+      location: plant.location || null,
+      plantedAt: plant.planted_at || null,
+      notes: plant.notes || null,
+    };
 
     const r = await generateOnce({
-  
       contents:
-        `Hôm nay là ${today}. Tạo lịch chăm sóc 14 ngày cho cây: ${JSON.stringify(plant)}. ` +
-        `Thời tiết: ${weather ?? 'không rõ'}. Chỉ trả JSON dạng ` +
-        `[{"task":"tưới nước|bón phân|kiểm tra sâu bệnh|xoay chậu","date":"YYYY-MM-DD","note":"..."}]`,
+        `Hôm nay theo giờ Việt Nam là ${today}. Tạo tối đa 14 việc chăm sóc phù hợp riêng cho hồ sơ cây sau: ${JSON.stringify(profile)}. ` +
+        `Cân nhắc ngày trồng, vị trí, ghi chú và thời tiết hiện tại (${weather ?? 'không có dữ liệu thời tiết'}). ` +
+        `Chỉ tạo việc cần thiết, không đưa liều lượng thuốc hoặc khẳng định chẩn đoán. ` +
+        `Chỉ trả JSON array, mỗi phần tử có title (tối đa 100 ký tự), activity (một trong watering, fertilizing, observation, pruning, repotting, rotation, misting, custom), ` +
+        `date (YYYY-MM-DD từ ngày mai đến 14 ngày tới), note (tối đa 500 ký tự). Đây là bản xem trước, không lưu lịch.`,
       config: { responseMimeType: 'application/json' },
     });
 
     const items = JSON.parse(r.text);
-    const rows = items
-      .filter((i) => i.task && /^\d{4}-\d{2}-\d{2}$/.test(i.date))
-      .slice(0, 30)
-      .map((i) => ({
-        plant_id: plantId,
-        task: i.task,
-        due_date: i.date,
-        note: i.note || '',
+    const allowedActivities = new Set(['watering', 'fertilizing', 'observation', 'pruning', 'repotting', 'rotation', 'misting', 'custom']);
+    const validDate = (value) => {
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+      return Number.isFinite(timestamp)
+        && new Date(timestamp).toISOString().slice(0, 10) === value
+        && value > today
+        && value <= new Date(Date.parse(`${today}T00:00:00.000Z`) + 14 * 86400000).toISOString().slice(0, 10);
+    };
+    if (!Array.isArray(items)) throw new Error('invalid_schedule_shape');
+    const candidates = items.slice(0, 14);
+    if (candidates.some((item) => !item || typeof item !== 'object'
+        || typeof item.title !== 'string' || !item.title.trim()
+        || !allowedActivities.has(item.activity)
+        || !validDate(item.date)
+        || (item.note !== undefined && typeof item.note !== 'string'))) {
+      throw new Error('invalid_schedule_item');
+    }
+    const suggestions = candidates.map((item) => ({
+        title: item.title.trim().slice(0, 100),
+        activity: item.activity,
+        date: item.date,
+        note: (item.note || '').trim().slice(0, 500),
       }));
-
-    const { data: inserted, error } = await req.db.from('reminders').insert(rows).select();
-    if (error) throw error;
-    res.json({ reminders: inserted });
+    if (!suggestions.length) throw new Error('empty_schedule_preview');
+    res.json({ plantName: plant.name, items: suggestions });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Không tạo được lịch, thử lại nhé.' });
+    console.error('[schedule] preview_failed', e instanceof Error ? e.message : 'unknown_error');
+    res.status(503).json({ error: 'Không thể tạo bản xem trước lịch lúc này. Hãy thử lại.' });
   }
 });
 
