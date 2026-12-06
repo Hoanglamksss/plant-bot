@@ -302,14 +302,17 @@ ${chunks.map((c, i) => `[${i + 1}] ${c.content}`).join('\n') || '(không có)'}`
 
     // Lưu 2 lần riêng để created_at khác nhau, giữ đúng thứ tự khi đọc lại
     await timed(req.timings, 'conversation_db_ms', async () => {
-      await req.db
+      const { error: userMessageError } = await req.db
         .from('messages')
         .insert({ conversation_id: convId, role: 'user', content: message, has_image: !!image });
-      const { data: saved } = await req.db
+      if (userMessageError) throw userMessageError;
+      const { data: saved, error: assistantMessageError } = await req.db
         .from('messages')
         .insert({ conversation_id: convId, role: 'assistant', content: full })
         .select()
         .single();
+      if (assistantMessageError) throw assistantMessageError;
+      if (!saved?.id) throw new Error('CHAT_MESSAGE_NOT_SAVED');
 
       send({ done: true, messageId: saved?.id });
     });

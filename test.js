@@ -44,7 +44,10 @@ while (true) {
   const events = buf.split('\n\n');
   buf = events.pop();
   for (const ev of events) {
-    const d = JSON.parse(ev.replace(/^data: /, ''));
+    const payload = ev.split('\n').filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart()).join('\n');
+    if (!payload) continue;
+    const d = JSON.parse(payload);
     if (d.t) process.stdout.write(d.t);
     else console.log('\n[meta]', JSON.stringify(d));
   }
