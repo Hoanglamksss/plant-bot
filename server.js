@@ -122,7 +122,10 @@ app.get('/', (req, res) => res.send('Plant bot đang chạy'));
 
 // ---------- Chat (SSE streaming) ----------
 app.post('/api/chat', auth, async (req, res) => {
-  const { conversationId, message, image, lat, lon } = req.body; // image: { mimeType, data(base64) }
+  const { conversationId, message, image, lat, lon, plantId } = req.body;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (plantId && (typeof plantId !== 'string' || !UUID_RE.test(plantId)))
+    return res.status(400).json({ error: 'plantId không hợp lệ' });
   if (!message || message.length > 2000)
     return res.status(400).json({ error: 'Tin nhắn không hợp lệ' });
   if (image && (!/^image\/(jpeg|png|webp)$/.test(image.mimeType) || image.data.length > 5_000_000))
@@ -132,33 +135,40 @@ app.post('/api/chat', auth, async (req, res) => {
   const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
 
   try {
+    const [hist, plants, weather, chunks] = await Promise.all([
+      conversationId
+        ? req.db.from('messages')
+            .select('role,content')
+            .eq('conversation_id', conversationId)
+            .order('created_at', { ascending: false })
+            .limit(10)
+        : { data: [] },
+      req.db.from('plants').select('id,name,species,location,planted_at,notes'),
+      lat && lon ? getWeather(lat, lon) : null,
+      retrieve(req.db, message),
+    ]);
+
+    if (plantId && plants.error) throw plants.error;
+    const allPlants = plants.data || [];
+    const focus = plantId ? allPlants.find((p) => p.id === plantId.toLowerCase()) : null;
+    if (plantId && !focus) return res.status(404).json({ error: 'Không tìm thấy cây đã chọn' });
+
     let convId = conversationId;
     if (!convId) {
       const { data, error } = await req.db
         .from('conversations')
-        .insert({ title: message.slice(0, 40) })
+        .insert({ title: message.slice(0, 40), plant_id: plantId || null })
         .select()
         .single();
       if (error) throw error;
       convId = data.id;
     }
 
-    const [hist, plants, weather, chunks] = await Promise.all([
-      req.db
-        .from('messages')
-        .select('role,content')
-        .eq('conversation_id', convId)
-        .order('created_at', { ascending: false })
-        .limit(10),
-      req.db.from('plants').select('name,species,location,planted_at,notes'),
-      lat && lon ? getWeather(lat, lon) : null,
-      retrieve(req.db, message),
-    ]);
-
     const system = `Bạn là trợ lý chăm sóc cây trồng. Trả lời bằng tiếng Việt tự nhiên, ngắn gọn, dễ làm theo.
 Quy tắc: chỉ khuyên khi có cơ sở, không chắc thì nói rõ; không đưa liều lượng thuốc bảo vệ thực vật cụ thể;
 bệnh nặng thì khuyên hỏi cán bộ khuyến nông. Nếu dùng tài liệu tham khảo, ghi [số] ngay sau ý đó.
-Cây của người dùng: ${JSON.stringify(plants.data || [])}
+Cây người dùng đang hỏi (trả lời đúng cho cây này): ${focus ? JSON.stringify(focus) : 'không chọn cây cụ thể'}
+Các cây khác của người dùng: ${JSON.stringify(allPlants.filter((p) => p !== focus))}
 Thời tiết: ${weather ?? 'không có dữ liệu'}
 Tài liệu tham khảo:
 ${chunks.map((c, i) => `[${i + 1}] ${c.content}`).join('\n') || '(không có)'}`;
@@ -251,9 +261,9 @@ app.post('/api/schedule', auth, async (req, res) => {
         note: i.note || '',
       }));
 
-    const { error } = await req.db.from('reminders').insert(rows);
+    const { data: inserted, error } = await req.db.from('reminders').insert(rows).select();
     if (error) throw error;
-    res.json({ reminders: rows });
+    res.json({ reminders: inserted });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'Không tạo được lịch, thử lại nhé.' });

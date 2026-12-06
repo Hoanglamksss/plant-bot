@@ -10,7 +10,7 @@ import { createClient } from '@supabase/supabase-js';
 
 dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)), override: true });
 
-const API = process.env.TEST_API_URL || 'http://localhost:3000';
+const API = (process.env.TEST_API_URL || 'http://localhost:3000').replace(/\/+$/, '');
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY);
 
 const { data: login, error } = await supabase.auth.signInWithPassword({
