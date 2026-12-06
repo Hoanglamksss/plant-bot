@@ -331,6 +331,94 @@ ${chunks.map((c, i) => `[${i + 1}] ${c.content}`).join('\n') || '(không có)'}`
   }
 });
 
+const scanAnalysisSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['suspectedDisease', 'confidence', 'symptomsObserved', 'treatmentSteps', 'consultAgronomistWhen'],
+  properties: {
+    suspectedDisease: { type: 'string', description: 'Nhận định ngắn, tối đa 200 ký tự.' },
+    confidence: { type: 'string', enum: ['cao', 'trung bình', 'thấp'] },
+    symptomsObserved: { type: 'array', maxItems: 8, items: { type: 'string' } },
+    treatmentSteps: { type: 'array', maxItems: 8, items: { type: 'string' } },
+    consultAgronomistWhen: { type: 'string', description: 'Khi cần tư vấn thêm, tối đa 800 ký tự.' },
+  },
+};
+const scanTextLimits = { suspectedDisease: 200, confidence: 20, consultAgronomistWhen: 800 };
+const scanBlockedReasons = new Set([
+  'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII',
+  'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'ESCALATION', 'PUP_LIMITED_DISABLED',
+]);
+
+function parseScanAnalysis(result) {
+  const finishReason = result?.candidates?.[0]?.finishReason;
+  if (result?.promptFeedback?.blockReason || scanBlockedReasons.has(finishReason)) {
+    throw new Error('AI_SCAN_BLOCKED');
+  }
+  if (finishReason === 'MAX_TOKENS') throw new Error('AI_SCAN_TRUNCATED');
+  if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error('AI_SCAN_EMPTY_RESPONSE');
+  let parsed;
+  try {
+    parsed = JSON.parse(result.text);
+  } catch {
+    throw new Error('AI_SCAN_INVALID_JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || scanAnalysisSchema.required.some((key) => !Object.hasOwn(parsed, key))
+    || Object.keys(parsed).some((key) => !Object.hasOwn(scanAnalysisSchema.properties, key))) {
+    throw new Error('AI_SCAN_INVALID_SHAPE');
+  }
+  const analysis = {};
+  for (const [key, schema] of Object.entries(scanAnalysisSchema.properties)) {
+    const value = parsed[key];
+    if (schema.type === 'string') {
+      if (typeof value !== 'string' || !value.trim() || value.length > scanTextLimits[key]
+        || (schema.enum && !schema.enum.includes(value))) throw new Error('AI_SCAN_INVALID_SHAPE');
+      analysis[key] = value.trim();
+    } else {
+      if (!Array.isArray(value) || value.length > schema.maxItems
+        || value.some((item) => typeof item !== 'string' || !item.trim() || item.length > 500)) {
+        throw new Error('AI_SCAN_INVALID_SHAPE');
+      }
+      analysis[key] = value.map((item) => item.trim());
+    }
+  }
+  return analysis;
+}
+
+async function generateScanAnalysis(contents, requestId) {
+  const models = [...new Set(MODELS.filter((model) => typeof model === 'string' && model.trim()))].slice(0, 2);
+  if (!models.length) throw new Error('AI_SCAN_MODEL_NOT_CONFIGURED');
+  const signal = AbortSignal.timeout(90_000);
+  let lastError;
+  // At most two provider calls, including output validation; use the fallback
+  // model on the second call, or retry the sole configured model once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const result = await ai.models.generateContent({
+        model: models[Math.min(attempt, models.length - 1)],
+        contents,
+        config: {
+          responseMimeType: 'application/json',
+          responseJsonSchema: scanAnalysisSchema,
+          maxOutputTokens: 8192,
+          abortSignal: signal,
+          httpOptions: { timeout: 40_000, retryOptions: { attempts: 1 } },
+          systemInstruction: 'Bạn là chuyên gia chăm sóc cây trồng. Không suy diễn dấu hiệu không nhìn thấy; nếu chưa đủ bằng chứng, nói chưa thể xác định. Trả lời ngắn gọn bằng tiếng Việt theo schema JSON.',
+        },
+      });
+      return parseScanAnalysis(result);
+    } catch (error) {
+      const code = error instanceof Error && /^AI_SCAN_[A-Z_]+$/.test(error.message)
+        ? error.message : 'AI_SCAN_PROVIDER_ERROR';
+      const status = Number.isInteger(error?.status) ? error.status : null;
+      console.warn('[scan] attempt_failed', { request_id: requestId, attempt: attempt + 1, code, status });
+      lastError = new Error(code);
+      if (code === 'AI_SCAN_BLOCKED' || signal.aborted || status === 401 || status === 403) throw lastError;
+    }
+  }
+  throw lastError;
+}
+
 app.post('/api/scan', auth, async (req, res) => {
   const { image, plantId, speciesCode } = req.body;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -376,46 +464,14 @@ app.post('/api/scan', auth, async (req, res) => {
       `"consultAgronomistWhen":"..."}.` +
       `Nêu rõ khi nào cần hỏi cán bộ khuyến nông. ` +
       (plant ? `Hồ sơ cây đã chọn: ${JSON.stringify(plant)}.` : 'Người dùng chưa chọn hồ sơ cây.');
-    const result = await generateOnce({
-      contents: [{
+    const analysis = await generateScanAnalysis([{
         role: 'user',
         parts: [
           { text: prompt },
           { inlineData: { mimeType: 'image/jpeg', data: image.data } },
         ],
-      }],
-      config: {
-        responseMimeType: 'application/json',
-        maxOutputTokens: 1024,
-        systemInstruction: 'Bạn là chuyên gia chăm sóc cây trồng. Không suy diễn dấu hiệu không nhìn thấy; nếu chưa đủ bằng chứng, nói chưa thể xác định.',
-      },
-    });
-
-    let parsed;
-    try {
-      parsed = JSON.parse(result.text);
-    } catch {
-      throw new Error('AI_SCAN_INVALID_JSON');
-    }
-    const isText = (value, maxLength) => typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
-    const isTextList = (value) => Array.isArray(value) && value.length <= 8
-      && value.every((item) => isText(item, 500));
-    if (!parsed || typeof parsed !== 'object'
-      || !isText(parsed.suspectedDisease, 200)
-      || !['cao', 'trung bình', 'thấp'].includes(parsed.confidence)
-      || !isTextList(parsed.symptomsObserved)
-      || !isTextList(parsed.treatmentSteps)
-      || !isText(parsed.consultAgronomistWhen, 800)) {
-      throw new Error('AI_SCAN_INVALID_SHAPE');
-    }
-
-    res.json({
-      suspectedDisease: parsed.suspectedDisease.trim(),
-      confidence: parsed.confidence,
-      symptomsObserved: parsed.symptomsObserved.map((item) => item.trim()),
-      treatmentSteps: parsed.treatmentSteps.map((item) => item.trim()),
-      consultAgronomistWhen: parsed.consultAgronomistWhen.trim(),
-    });
+      }], req.requestId);
+    res.json(analysis);
   } catch (error) {
     console.error('[scan] analysis_failed', req.requestId, error instanceof Error ? error.message : 'unknown_error');
     res.status(503).json({ error: 'AI chưa thể phân tích ảnh lúc này. Hãy thử lại; kết quả không được thay bằng lời khuyên mẫu.' });
